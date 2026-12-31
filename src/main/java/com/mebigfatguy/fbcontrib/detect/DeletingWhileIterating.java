@@ -36,7 +36,6 @@ import org.apache.bcel.classfile.LocalVariable;
 import org.apache.bcel.classfile.LocalVariableTable;
 
 import com.mebigfatguy.fbcontrib.utils.BugType;
-import com.mebigfatguy.fbcontrib.utils.CodeByteUtils;
 import com.mebigfatguy.fbcontrib.utils.OpcodeUtils;
 import com.mebigfatguy.fbcontrib.utils.QMethod;
 import com.mebigfatguy.fbcontrib.utils.RegisterUtils;
@@ -113,6 +112,7 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
     private Map<Integer, Integer> groupToIterator;
     private Map<Integer, Loop> loops;
     private Map<Integer, BitSet> endOfScopes;
+    private List<PendingDWI> pendingDWIs;
 
     /**
      * constructs a DWI detector given the reporter to report bugs on
@@ -125,7 +125,7 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
 
     /**
      * implements the visitor to setup the opcode stack, collectionGroups,
-     * groupToIterator and loops
+     * groupToIterator, loops and pending issues
      *
      * @param classContext the context object of the currently parsed class
      */
@@ -139,18 +139,20 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
             collectionGroups = new ArrayList<>();
             groupToIterator = new HashMap<>();
             loops = new HashMap<>(10);
+            pendingDWIs = new ArrayList<>();
             super.visitClassContext(classContext);
         } finally {
             collectionGroups = null;
             groupToIterator = null;
             loops = null;
             endOfScopes = null;
+            pendingDWIs = null;
         }
     }
 
     /**
-     * implements the visitor to reset the stack, collectionGroups, groupToIterator
-     * and loops
+     * implements the visitor to reset the stack, collectionGroups, groupToIterator,
+     * loops and pending issues
      *
      * @param obj the context object of the currently parsed code block
      */
@@ -159,6 +161,7 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
         collectionGroups.clear();
         groupToIterator.clear();
         loops.clear();
+        pendingDWIs.clear();
         buildVariableEndScopeMap();
 
         super.visitCode(obj);
@@ -175,6 +178,7 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
         int groupId = -1;
 
         try {
+            checkPendingIssues(seen);
             stack.precomputation(this);
 
             if (seen == Const.INVOKEINTERFACE || seen == Const.INVOKEVIRTUAL) {
@@ -196,16 +200,8 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
                             if ((id >= 0) && collectionGroups.get(id).isStandardCollection()) {
                                 Integer it = groupToIterator.get(Integer.valueOf(id));
                                 Loop loop = loops.get(it);
-                                if (loop != null) {
-                                    int pc = getPC();
-                                    if (loop.hasPC(pc)) {
-                                        boolean needPop = !Values.SIG_VOID.equals(SignatureUtils.getReturnSignature(signature));
-
-                                        if (!breakFollows(loop, needPop) && !returnFollows(needPop)) {
-                                            bugReporter.reportBug(new BugInstance(this, BugType.DWI_DELETING_WHILE_ITERATING.name(), NORMAL_PRIORITY)
-                                                    .addClass(this).addMethod(this).addSourceLine(this));
-                                        }
-                                    }
+                                if ((loop != null) && loop.hasPC(getPC())) {
+                                    addPendingDWI(BugType.DWI_DELETING_WHILE_ITERATING, loop);
                                 }
                             }
                         }
@@ -220,18 +216,8 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
                                     Integer it = groupToIterator.get(Integer.valueOf(id));
                                     if (it != null) {
                                         Loop loop = loops.get(it);
-                                        if (loop != null) {
-                                            int pc = getPC();
-                                            if (loop.hasPC(pc)) {
-                                                boolean needPop = !Values.SIG_VOID.equals(SignatureUtils.getReturnSignature(signature));
-                                                boolean breakFollows = breakFollows(loop, needPop);
-                                                boolean returnFollows = !breakFollows && returnFollows(needPop);
-
-                                                if (!breakFollows && !returnFollows) {
-                                                    bugReporter.reportBug(new BugInstance(this, BugType.DWI_MODIFYING_WHILE_ITERATING.name(), NORMAL_PRIORITY)
-                                                            .addClass(this).addMethod(this).addSourceLine(this));
-                                                }
-                                            }
+                                        if ((loop != null) && loop.hasPC(getPC())) {
+                                            addPendingDWI(BugType.DWI_MODIFYING_WHILE_ITERATING, loop);
                                         }
                                     }
                                 }
@@ -339,68 +325,60 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
     }
 
     /**
-     * looks to see if the following instruction is a GOTO, preceded by potentially
-     * a pop
+     * records a modification found at the current instruction, to be reported only
+     * if the loop can't be shown to be exited afterwards
      *
-     * @param loop     the loop structure we are checking
-     * @param needsPop whether we expect to see a pop next
-     *
-     * @return whether a GOTO is found
+     * @param type the type of bug
+     * @param loop the loop containing the modification
      */
-    private boolean breakFollows(Loop loop, boolean needsPop) {
-
-        byte[] code = getCode().getCode();
-        int nextPC = getNextPC();
-
-        if (needsPop) {
-            int popOp = CodeByteUtils.getbyte(code, nextPC++);
-            if (popOp != Const.POP) {
-                return false;
-            }
-        }
-
-        int gotoOp = CodeByteUtils.getbyte(code, nextPC);
-        if ((gotoOp == Const.GOTO) || (gotoOp == Const.GOTO_W)) {
-            int target = nextPC + CodeByteUtils.getshort(code, nextPC + 1);
-            if (target > loop.getLoopFinish()) {
-                return true;
-            }
-        }
-
-        return false;
+    private void addPendingDWI(BugType type, Loop loop) {
+        BugInstance bug = new BugInstance(this, type.name(), NORMAL_PRIORITY).addClass(this).addMethod(this).addSourceLine(this);
+        pendingDWIs.add(new PendingDWI(bug, loop, getPC()));
     }
 
     /**
-     * This attempts to see if there is some form of a return statement following
-     * the collection modifying statement in the loop. It is a bad cheat, because,
-     * we may allow a POP, or an ALOAD/ILOAD etc before the return. this is sloppy
-     * tho as it might be a multibyte instruction. It also might be a complex piece
-     * of code to load the return, or the method may not allow returns. But
-     * hopefully it's better than it was.
+     * discards pending bugs when an unguarded exit from the loop is seen, and
+     * reports them when the bottom of the loop is reached or the loop can continue
      *
-     * @param couldSeePop if the preceding instruction returns a value, and thus
-     *                    might need to be popped
-     *
-     * @return when a following instruction issues some sort of return
+     * @param seen the opcode of the currently parsed instruction
      */
-    private boolean returnFollows(boolean couldSeePop) {
+    private void checkPendingIssues(int seen) {
+        int pc = getPC();
+        for (Iterator<PendingDWI> it = pendingDWIs.iterator(); it.hasNext();) {
+            PendingDWI pending = it.next();
+            int finish = pending.loop.getLoopFinish();
 
-        byte[] code = getCode().getCode();
-        int nextPC = getNextPC();
-
-        int nextOp = CodeByteUtils.getbyte(code, nextPC++);
-
-        if ((nextOp >= Const.IRETURN) && (nextOp <= Const.RETURN)) {
-            return true;
-        } else if ((couldSeePop) && (nextOp == Const.POP)) {
-            nextOp = CodeByteUtils.getbyte(code, nextPC++);
-            if ((nextOp >= Const.IRETURN) && (nextOp <= Const.RETURN)) {
-                return true;
+            if (pc >= finish) {
+                bugReporter.reportBug(pending.bug);
+                it.remove();
+            } else if (((seen >= Const.IRETURN) && (seen <= Const.RETURN)) || (seen == Const.ATHROW)) {
+                if (pc >= pending.guardEnd) {
+                    it.remove();
+                }
+            } else if ((seen == Const.TABLESWITCH) || (seen == Const.LOOKUPSWITCH)) {
+                int maxOffset = getDefaultSwitchOffset();
+                for (int offset : getSwitchOffsets()) {
+                    maxOffset = Math.max(maxOffset, offset);
+                }
+                if (pc + maxOffset <= finish) {
+                    pending.guardEnd = Math.max(pending.guardEnd, pc + maxOffset);
+                }
+            } else if (isBranch(seen)) {
+                int target = getBranchTarget();
+                if (target < pending.loop.getLoopStart()) {
+                    // a continue, so the iterator can be used again
+                    bugReporter.reportBug(pending.bug);
+                    it.remove();
+                } else if (target > finish) {
+                    // only an unguarded goto is a certain break
+                    if (((seen == Const.GOTO) || (seen == Const.GOTO_W)) && (pc >= pending.guardEnd)) {
+                        it.remove();
+                    }
+                } else if (target > pc) {
+                    pending.guardEnd = Math.max(pending.guardEnd, target);
+                }
             }
         }
-
-        nextOp = CodeByteUtils.getbyte(code, nextPC++);
-        return (nextOp >= Const.IRETURN) && (nextOp <= Const.RETURN);
     }
 
     /**
@@ -556,6 +534,27 @@ public class DeletingWhileIterating extends AbstractCollectionScanningDetector {
 
         boolean hasPC(int pc) {
             return (loopStart <= pc) && (pc <= loopFinish);
+        }
+
+        @Override
+        public String toString() {
+            return ToString.build(this);
+        }
+    }
+
+    /**
+     * represents a modification of an iterated collection that has not yet been
+     * reported
+     */
+    static class PendingDWI {
+        final BugInstance bug;
+        final Loop loop;
+        int guardEnd;
+
+        PendingDWI(BugInstance bug, Loop loop, int pc) {
+            this.bug = bug;
+            this.loop = loop;
+            guardEnd = pc;
         }
 
         @Override
