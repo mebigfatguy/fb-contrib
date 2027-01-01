@@ -22,6 +22,8 @@ import java.util.ArrayDeque;
 import java.util.BitSet;
 import java.util.Deque;
 import java.util.Iterator;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 
 import javax.annotation.Nullable;
 
@@ -73,6 +75,7 @@ public class BuryingLogic extends BytecodeScanningDetector {
     private BugReporter bugReporter;
     private OpcodeStack stack;
     private IfBlocks ifBlocks;
+    private NavigableMap<Integer, Integer> branchSources;
     /**
      * if an previous if block has been closed off with a return, hold onto it.
      */
@@ -137,12 +140,14 @@ public class BuryingLogic extends BytecodeScanningDetector {
         try {
             stack = new OpcodeStack();
             ifBlocks = new IfBlocks();
+            branchSources = new TreeMap<>();
             gotoBranchPCs = new BitSet();
             casePositions = new BitSet();
             super.visitClassContext(classContext);
         } finally {
             stack = null;
             ifBlocks = null;
+            branchSources = null;
             catchPCs = null;
             gotoBranchPCs = null;
             casePositions = null;
@@ -158,6 +163,7 @@ public class BuryingLogic extends BytecodeScanningDetector {
 
         stack.resetForMethodEntry(this);
         ifBlocks.clear();
+        branchSources.clear();
         activeUnconditional = null;
 
         CodeException[] ces = obj.getExceptionTable();
@@ -190,6 +196,10 @@ public class BuryingLogic extends BytecodeScanningDetector {
     public void sawOpcode(int seen) {
 
         try {
+            if (isBranch(seen) && (getBranchOffset() > 0)) {
+                branchSources.put(getBranchTarget(), getPC());
+            }
+
             int blockCount = ifBlocks.countBlockEndsAtPC(getPC());
 
             if (blockCount > 1) {
@@ -211,6 +221,11 @@ public class BuryingLogic extends BytecodeScanningDetector {
                 if (isResetOp(seen)) {
                     lookingForResetOp = false;
                 } else {
+                    if (isBranch(seen)) {
+                        // whatever follows is conditional, so a later return
+                        // doesn't prove that the else always returns
+                        activeUnconditional = null;
+                    }
                     return;
                 }
             }
@@ -239,16 +254,15 @@ public class BuryingLogic extends BytecodeScanningDetector {
 
                     double ratio = (double) ifSize / (double) elseSize;
                     if (ratio > lowBugRatioLimit) {
-                        bugReporter.reportBug(new BugInstance(this, BugType.BL_BURYING_LOGIC.name(),
-                                ratio > normalBugRatioLimit ? NORMAL_PRIORITY : LOW_PRIORITY).addClass(this)
-                                        .addMethod(this).addSourceLineRange(this, activeUnconditional.getStart(),
-                                                activeUnconditional.getEnd()));
+                        bugReporter
+                                .reportBug(new BugInstance(this, BugType.BL_BURYING_LOGIC.name(), ratio > normalBugRatioLimit ? NORMAL_PRIORITY : LOW_PRIORITY)
+                                        .addClass(this).addMethod(this).addSourceLineRange(this, activeUnconditional.getStart(), activeUnconditional.getEnd()));
                         throw new StopOpcodeParsingException();
                     }
                     activeUnconditional = null;
                 } else {
                     IfBlock blockAtPC = ifBlocks.getBlockAt(getPC());
-                    if ((blockAtPC != null) && (getNextPC() == blockAtPC.getEnd()) && !gotoAcrossPC(getNextPC())) {
+                    if ((blockAtPC != null) && (getNextPC() == blockAtPC.getEnd()) && !gotoAcrossPC(getNextPC()) && !jumpsPast(blockAtPC)) {
                         activeUnconditional = blockAtPC;
                     }
                 }
@@ -287,8 +301,16 @@ public class BuryingLogic extends BytecodeScanningDetector {
      */
     private boolean isResetOp(int seen) {
         return resetOps.get(seen) || OpcodeUtils.isStore(seen) || OpcodeUtils.isReturn(seen)
-                || ((OpcodeUtils.isInvoke(seen) && getSigConstantOperand().endsWith(")V"))
-                        || (isBranch(seen) && (getBranchOffset() < 0)));
+                || ((OpcodeUtils.isInvoke(seen) && getSigConstantOperand().endsWith(")V")) || (isBranch(seen) && (getBranchOffset() < 0)));
+    }
+
+    private boolean jumpsPast(IfBlock block) {
+        for (int source : branchSources.tailMap(block.getEnd(), true).values()) {
+            if (source >= block.getStart()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
