@@ -63,6 +63,7 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
     private List<IfBlock> ifBlocks;
     private Map<Integer, Integer> loadedRegs;
     private BitSet loopLocations;
+    private Map<Integer, Integer> forwardGotos;
 
     /**
      * constructs an SLS detector given the reporter to report bugs on
@@ -84,12 +85,14 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
             ifBlocks = new ArrayList<>();
             loadedRegs = new HashMap<>();
             loopLocations = new BitSet();
+            forwardGotos = new HashMap<>();
             stack = new OpcodeStack();
             super.visitClassContext(classContext);
         } finally {
             ifBlocks = null;
             loadedRegs = null;
             loopLocations = null;
+            forwardGotos = null;
             stack = null;
         }
     }
@@ -105,6 +108,7 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
             ifBlocks.clear();
             loadedRegs.clear();
             loopLocations.clear();
+            forwardGotos.clear();
             stack.resetForMethodEntry(this);
             state = State.SAW_NOTHING;
             super.visitCode(obj);
@@ -119,6 +123,10 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
      */
     @Override
     public void sawOpcode(int seen) {
+        if (((seen == Const.GOTO) || (seen == Const.GOTO_W)) && (getBranchOffset() > 0)) {
+            forwardGotos.put(getPC(), getBranchTarget());
+        }
+
         try {
             switch (state) {
             case SAW_NOTHING:
@@ -174,6 +182,20 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
     private void sawOpcodeAfterBranch(int seen) {
         if (!ifBlocks.isEmpty()) {
             IfBlock block = ifBlocks.get(ifBlocks.size() - 1);
+            if (getPC() < block.end) {
+                if ((seen == Const.TABLESWITCH) || (seen == Const.LOOKUPSWITCH)) {
+                    block.complex = true;
+                } else if (isBranch(seen) && (seen != Const.GOTO) && (seen != Const.GOTO_W)) {
+                    // a branch to block.end with no work before it is just part of an && condition
+                    if (block.didSomething || (getBranchTarget() != block.end)) {
+                        block.complex = true;
+                    }
+                } else if (OpcodeUtils.isStore(seen) || (seen == Const.IINC) || (seen == Const.PUTFIELD) || (seen == Const.PUTSTATIC)
+                        || (OpcodeUtils.isInvoke(seen) && getSigConstantOperand().endsWith(")V"))) {
+                    block.didSomething = true;
+                }
+            }
+
             if (OpcodeUtils.isStore(seen)) {
                 int reg = RegisterUtils.getStoreReg(this, seen);
                 if (!loadedRegs.containsKey(reg)) {
@@ -218,7 +240,7 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
             while (it.hasNext()) {
                 IfBlock block = it.next();
                 if ((target <= block.start) && (getPC() >= block.end)) {
-                    if (block.storeRegs.size() == 1) {
+                    if ((block.storeRegs.size() == 1) && !block.complex && !isElse(block, target)) {
                         blocksInLoop.add(block);
                     }
                     it.remove();
@@ -270,6 +292,15 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
         }
     }
 
+    private boolean isElse(IfBlock block, int loopStart) {
+        for (Map.Entry<Integer, Integer> jump : forwardGotos.entrySet()) {
+            if ((jump.getKey() >= loopStart) && (jump.getKey() < block.start) && (jump.getValue() >= block.end)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * looks for methods that contain a GOTO opcodes
      *
@@ -287,6 +318,8 @@ public class SuspiciousLoopSearch extends BytecodeScanningDetector {
     static class IfBlock {
         int start;
         int end;
+        boolean didSomething;
+        boolean complex;
         final Map<Integer, Integer> storeRegs;
 
         public IfBlock(int start, int end) {
