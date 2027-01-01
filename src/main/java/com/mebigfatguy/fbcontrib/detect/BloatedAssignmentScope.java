@@ -26,6 +26,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -105,9 +106,11 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
     private BitSet catchHandlers;
     private BitSet switchTargets;
     private List<Integer> monitorSyncPCs;
+    private Set<InstanceOfDetails> instanceOfChecks;
     private boolean dontReport;
     private boolean sawDup;
     private boolean sawNull;
+    private boolean sawPatternCast;
 
     /**
      * constructs a BAS detector given the reporter to report bugs on
@@ -131,6 +134,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
             catchHandlers = new BitSet();
             switchTargets = new BitSet();
             monitorSyncPCs = new ArrayList<>(5);
+            instanceOfChecks = new HashSet<>();
             stack = new OpcodeStack();
             super.visitClassContext(classContext);
         } finally {
@@ -139,6 +143,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
             catchHandlers = null;
             switchTargets = null;
             monitorSyncPCs = null;
+            instanceOfChecks = null;
             stack = null;
         }
     }
@@ -176,9 +181,11 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
 
             switchTargets.clear();
             stack.resetForMethodEntry(this);
+            instanceOfChecks.clear();
             dontReport = false;
             sawDup = false;
             sawNull = false;
+            sawPatternCast = false;
             super.visitCode(obj);
 
             if (!dontReport) {
@@ -199,6 +206,8 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
     @Override
     public void sawOpcode(int seen) {
         UserObject uo = null;
+        boolean patternCast = false;
+
         try {
             stack.precomputation(this);
 
@@ -231,10 +240,15 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
                 sawMonitorEnter(pc);
             } else if (seen == Const.MONITOREXIT) {
                 sawMonitorExit(pc);
+            } else if (seen == Const.INSTANCEOF) {
+                sawInstanceOf();
+            } else if (seen == Const.CHECKCAST) {
+                patternCast = sawCheckCast();
             }
 
             sawDup = seen == Const.DUP;
             sawNull = seen == Const.ACONST_NULL;
+            sawPatternCast = patternCast;
         } finally {
             TernaryPatcher.pre(stack, seen);
             stack.sawOpcode(this, seen);
@@ -267,6 +281,8 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
         } else if (!monitorSyncPCs.isEmpty()) {
             ignoreRegs.set(reg);
         } else if (sawNull) {
+            ignoreRegs.set(reg);
+        } else if (sawPatternCast) {
             ignoreRegs.set(reg);
         } else if (isRiskyStoreClass(reg)) {
             ignoreRegs.set(reg);
@@ -573,6 +589,26 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
             }
             monitorSyncPCs.remove(monitorSyncPCs.size() - 1);
         }
+    }
+
+    private void sawInstanceOf() {
+        if (stack.getStackDepth() > 0) {
+            int reg = stack.getStackItem(0).getRegisterNumber();
+            if (reg >= 0) {
+                instanceOfChecks.add(new InstanceOfDetails(reg, getClassConstantOperand()));
+            }
+        }
+    }
+
+    private boolean sawCheckCast() {
+        if (stack.getStackDepth() > 0) {
+            int reg = stack.getStackItem(0).getRegisterNumber();
+            if (reg >= 0) {
+                return instanceOfChecks.contains(new InstanceOfDetails(reg, getClassConstantOperand()));
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1215,6 +1251,36 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
         }
 
         return false;
+    }
+
+    static class InstanceOfDetails {
+        int reg;
+        String classConstantOperand;
+
+        public InstanceOfDetails(int reg, String classConstantOperand) {
+            this.reg = reg;
+            this.classConstantOperand = classConstantOperand;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(classConstantOperand, Integer.valueOf(reg));
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (obj == null) {
+                return false;
+            }
+            if (getClass() != obj.getClass()) {
+                return false;
+            }
+            InstanceOfDetails other = (InstanceOfDetails) obj;
+            return Objects.equals(classConstantOperand, other.classConstantOperand) && reg == other.reg;
+        }
     }
 
     /**
