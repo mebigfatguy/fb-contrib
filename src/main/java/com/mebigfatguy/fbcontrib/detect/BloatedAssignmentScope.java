@@ -23,6 +23,7 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,8 +31,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import javax.annotation.Nullable;
-import org.apache.bcel.Const;
 
+import org.apache.bcel.Const;
 import org.apache.bcel.classfile.Code;
 import org.apache.bcel.classfile.CodeException;
 import org.apache.bcel.classfile.LocalVariable;
@@ -67,7 +68,7 @@ import edu.umd.cs.findbugs.ba.XField;
 @CustomUserValue
 public class BloatedAssignmentScope extends BytecodeScanningDetector {
     private static final Set<String> dangerousAssignmentClassSources = UnmodifiableSet.create(
-            // @formatter:off
+    // @formatter:off
             "java/io/BufferedInputStream", "java/io/DataInput", "java/io/DataInputStream", "java/io/InputStream",
             "java/io/ObjectInputStream", "java/io/BufferedReader", "java/io/FileReader", "java/io/Reader",
             "javax/nio/channels/Channel", "io/netty/channel/Channel"
@@ -75,7 +76,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
     );
 
     private static final Set<FQMethod> dangerousAssignmentMethodSources = UnmodifiableSet.create(
-            // @formatter:off
+    // @formatter:off
             new FQMethod(Values.SLASHED_JAVA_LANG_SYSTEM, "currentTimeMillis", SignatureBuilder.SIG_VOID_TO_LONG),
             new FQMethod(Values.SLASHED_JAVA_LANG_SYSTEM, "nanoTime", SignatureBuilder.SIG_VOID_TO_LONG),
             new FQMethod("java/util/Calendar", "get", SignatureBuilder.SIG_INT_TO_INT),
@@ -87,7 +88,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
     );
 
     private static final Set<Pattern> dangerousAssignmentMethodPatterns = UnmodifiableSet.create(
-            // @formatter:off
+    // @formatter:off
             Pattern.compile(".*serial.*", Pattern.CASE_INSENSITIVE),
             Pattern.compile(".*\\.read[^.]*", Pattern.CASE_INSENSITIVE),
             Pattern.compile(".*\\.create[^.]*", Pattern.CASE_INSENSITIVE)
@@ -216,8 +217,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
                 uo = sawInstanceCall(pc);
             } else if ((seen == Const.INVOKESTATIC) || (seen == Const.INVOKESPECIAL)) {
                 uo = sawStaticCall();
-            } else if (((seen >= Const.IFEQ) && (seen <= Const.GOTO)) || (seen == Const.IFNULL)
-                    || (seen == Const.IFNONNULL) || (seen == Const.GOTO_W)) {
+            } else if (((seen >= Const.IFEQ) && (seen <= Const.GOTO)) || (seen == Const.IFNULL) || (seen == Const.IFNONNULL) || (seen == Const.GOTO_W)) {
                 sawBranch(seen, pc);
             } else if (seen == Const.GETFIELD) {
                 uo = sawGetField();
@@ -313,14 +313,20 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
      */
     private void sawIINC(int pc) {
         int reg = getRegisterOperand();
+
+        ScopeBlock sb = findScopeBlock(rootScopeBlock, pc);
+        if (sb != null) {
+            sb.markFieldAssociatedWrites(reg);
+        }
+
         if (!ignoreRegs.get(reg)) {
-            ScopeBlock sb = findScopeBlock(rootScopeBlock, pc);
             if (sb != null) {
                 sb.addLoad(reg, pc);
             } else {
                 ignoreRegs.set(reg);
             }
         }
+
         if (catchHandlers.get(pc)) {
             ignoreRegs.set(reg);
         } else if (!monitorSyncPCs.isEmpty()) {
@@ -330,7 +336,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
         }
 
         if (!ignoreRegs.get(reg)) {
-            ScopeBlock sb = findScopeBlock(rootScopeBlock, pc);
+            sb = findScopeBlock(rootScopeBlock, pc);
             if (sb != null) {
                 sb.addStore(reg, pc, null);
                 if (sawDup) {
@@ -478,20 +484,20 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
             dontReport = true;
         }
 
+        Comparable<?> caller = getCallingObject();
+        if (caller != null) {
+            ScopeBlock sb = findScopeBlock(rootScopeBlock, pc);
+            if (sb != null) {
+                sb.removeByAssoc(caller);
+            }
+        }
+
         if (signature.endsWith(Values.SIG_VOID)) {
             return null;
         }
 
         MethodInfo mi = Statistics.getStatistics().getMethodStatistics(getClassConstantOperand(), name, signature);
-
         UserObject uo = new UserObject(getCallingObject(), mi.getModifiesState() || isRiskyMethodCall());
-
-        if (uo.caller != null) {
-            ScopeBlock sb = findScopeBlock(rootScopeBlock, pc);
-            if (sb != null) {
-                sb.removeByAssoc(uo.caller);
-            }
-        }
 
         return uo;
     }
@@ -579,10 +585,6 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
     @Nullable
     private Comparable<?> getCallingObject() {
         String sig = getSigConstantOperand();
-        if (Values.SIG_VOID.equals(SignatureUtils.getReturnSignature(sig))) {
-            return null;
-        }
-
         int numParameters = SignatureUtils.getNumParameters(sig);
 
         if (stack.getStackDepth() <= numParameters) {
@@ -651,8 +653,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
     private ScopeBlock findScopeBlockWithTarget(ScopeBlock sb, int start, int target) {
         ScopeBlock parentBlock = null;
         int finishLocation = sb.getFinish();
-        if ((sb.getStart() < start) && (finishLocation >= start)
-                && ((finishLocation <= target) || (sb.isGoto() && !sb.isLoop()))) {
+        if ((sb.getStart() < start) && (finishLocation >= start) && ((finishLocation <= target) || (sb.isGoto() && !sb.isLoop()))) {
             parentBlock = sb;
         }
 
@@ -757,7 +758,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
         private boolean isCase;
         private Map<Integer, Integer> loads;
         private Map<Integer, Integer> stores;
-        private Map<UserObject, Integer> assocs;
+        private Map<Integer, UserObject> assocs;
         private List<ScopeBlock> children;
 
         /**
@@ -948,7 +949,9 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
                 if (assocs == null) {
                     assocs = new HashMap<>(6);
                 }
-                assocs.put(assocObject, Integer.valueOf(reg));
+                assocs.put(reg, assocObject);
+            } else if (assocs != null) {
+                assocs.remove(reg);
             }
         }
 
@@ -956,17 +959,20 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
          * removes stores to registers that where retrieved from method calls on
          * assocObject
          *
-         * @param assocObject the object that a method call was just performed on
+         * @param source the object that a method call was just performed on
          */
-        public void removeByAssoc(Object assocObject) {
-            if (assocs != null) {
-                Integer reg = assocs.remove(assocObject);
-                if (reg != null) {
-                    if (loads != null) {
-                        loads.remove(reg);
-                    }
-                    if (stores != null) {
-                        stores.remove(reg);
+        public void removeByAssoc(Object source) {
+            for (ScopeBlock sb = this; sb != null; sb = sb.parent) {
+                if ((sb.assocs == null) || (sb.stores == null)) {
+                    continue;
+                }
+                Iterator<Map.Entry<Integer, UserObject>> it = sb.assocs.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Integer, UserObject> entry = it.next();
+                    UserObject uo = entry.getValue();
+                    if (source.equals(uo.caller) || source.equals(Integer.valueOf(uo.registerSource))) {
+                        sb.stores.remove(entry.getKey());
+                        it.remove();
                     }
                 }
             }
@@ -997,8 +1003,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
 
             if (children != null) {
                 for (ScopeBlock child : children) {
-                    if ((newChild.startLocation > child.startLocation)
-                            && (newChild.startLocation < child.finishLocation)) {
+                    if ((newChild.startLocation > child.startLocation) && (newChild.startLocation < child.finishLocation)) {
                         if (newChild.finishLocation > child.finishLocation) {
                             newChild.finishLocation = child.finishLocation;
                         }
@@ -1033,18 +1038,7 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
         }
 
         public void markFieldAssociatedWrites(int sourceReg) {
-            if (assocs != null) {
-                for (Map.Entry<UserObject, Integer> entry : assocs.entrySet()) {
-                    UserObject uo = entry.getKey();
-                    if ((uo.registerSource == sourceReg)
-                            || ((uo.caller instanceof Integer) && (((Integer) uo.caller).intValue() == sourceReg))) {
-                        Integer preWrittenFromField = entry.getValue();
-                        if ((preWrittenFromField != null) && (stores != null)) {
-                            stores.remove(preWrittenFromField);
-                        }
-                    }
-                }
-            }
+            removeByAssoc(Integer.valueOf(sourceReg));
         }
 
         /**
@@ -1092,11 +1086,9 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
                         }
                         if (!inIgnoreSB && (childUseCount == 1)) {
                             if (appearsToBeUserRegister(reg)) {
-                                bugReporter.reportBug(new BugInstance(BloatedAssignmentScope.this,
-                                        BugType.BAS_BLOATED_ASSIGNMENT_SCOPE.name(), NORMAL_PRIORITY)
-                                                .addClass(BloatedAssignmentScope.this)
-                                                .addMethod(BloatedAssignmentScope.this).addSourceLine(
-                                                        BloatedAssignmentScope.this, entry.getValue().intValue()));
+                                bugReporter.reportBug(new BugInstance(BloatedAssignmentScope.this, BugType.BAS_BLOATED_ASSIGNMENT_SCOPE.name(), NORMAL_PRIORITY)
+                                        .addClass(BloatedAssignmentScope.this).addMethod(BloatedAssignmentScope.this)
+                                        .addSourceLine(BloatedAssignmentScope.this, entry.getValue().intValue()));
                             }
                         }
                     }
@@ -1161,6 +1153,14 @@ public class BloatedAssignmentScope extends BytecodeScanningDetector {
          */
         public void pushUpLoadStores() {
             if (parent != null) {
+                if (assocs != null) {
+                    if (parent.assocs == null) {
+                        parent.assocs = assocs;
+                    } else {
+                        parent.assocs.putAll(assocs);
+                    }
+                    assocs = null;
+                }
                 if (loads != null) {
                     if (parent.loads != null) {
                         parent.loads.putAll(loads);
