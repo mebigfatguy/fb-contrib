@@ -66,12 +66,12 @@ import edu.umd.cs.findbugs.ba.SignatureParser;
 /**
  * looks for issues around use of @FunctionalInterface classes, especially in
  * use with Streams..
- * 
+ *
  * The first pass walks thru all the regular methods looking for InvokeVirtuals
  * The second pass walks thru all the synthetic methods looking for anonymous
  * methods
- * 
- * Future Ids: - filter before map, where the filter does what the map does
+ *
+ * Future ideas: - filter before map, where the filter does what the map does
  */
 @CustomUserValue
 public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
@@ -226,7 +226,8 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
             if (parseState == ParseState.LAMBDA) {
                 switch (anonState) {
                 case SEEN_NOTHING:
-                    if (seen == Const.ALOAD_0) {
+                    int argLoad = getMethod().isStatic() ? Const.ALOAD_0 : Const.ALOAD_1;
+                    if (seen == argLoad) {
                         anonState = AnonState.SEEN_ALOAD_0;
                     } else {
                         functionalInterfaceInfo.remove(getMethod().getName());
@@ -253,20 +254,6 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
                             throw new StopOpcodeParsingException();
                         }
                     } else if ((seen == Const.ARETURN) && (getPC() == 1)) {
-                        List<FIInfo> infos = functionalInterfaceInfo.get(getMethod().getName());
-                        if (infos != null) {
-                            Iterator<FIInfo> it = infos.iterator();
-                            while (it.hasNext()) {
-                                FIInfo info = it.next();
-                                if (info.wasPrecededByExplicitStackOp()) {
-                                    it.remove();
-                                }
-                            }
-                            if (infos.isEmpty()) {
-                                functionalInterfaceInfo.remove(getMethod().getName());
-                            }
-                        }
-
                         SignatureParser sp = new SignatureParser(getMethod().getSignature());
                         if (sp.getReturnTypeSignature().equals(sp.getParameter(0))) {
                             anonymousBugType.put(getMethod().getName(), BugType.FII_USE_FUNCTION_IDENTITY);
@@ -280,7 +267,7 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
 
                         anonState = AnonState.SEEN_ALOAD_1;
                     } else if (seen == Const.GETFIELD) {
-                        if (isParmLambda) {
+                        if (isParmLambda || !getMethod().isStatic()) {
                             functionalInterfaceInfo.remove(getMethod().getName());
                             throw new StopOpcodeParsingException();
                         }
@@ -349,9 +336,7 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
                                 functionalInterfaceInfo.put(anonName, fiis);
                             }
 
-                            int lastOp = getPrevOpcode(1);
-                            FIInfo fii = new FIInfo(getMethod(), SourceLineAnnotation.fromVisitedInstruction(this),
-                                    (lastOp == Const.GETFIELD) || (lastOp == Const.GETSTATIC) || OpcodeUtils.isALoad(lastOp), cmh.getReferenceKind());
+                            FIInfo fii = new FIInfo(getMethod(), SourceLineAnnotation.fromVisitedInstruction(this), cmh.getReferenceKind());
                             fiis.add(fii);
                         }
                     }
@@ -557,7 +542,9 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
                 }
                 }
             }
-        } catch (ClassNotFoundException e) {
+        } catch (
+
+        ClassNotFoundException e) {
             bugReporter.reportMissingClass(e);
         } finally {
             stack.sawOpcode(this, seen);
@@ -620,7 +607,8 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
 
     @Nullable
     private String getAnonymousName(ConstantMethodHandle cmh) {
-        if (cmh == null || (cmh.getReferenceKind() != Const.REF_invokeStatic && cmh.getReferenceKind() != Const.REF_invokeSpecial)) {
+        if (cmh == null || (cmh.getReferenceKind() != Const.REF_invokeStatic && cmh.getReferenceKind() != Const.REF_invokeSpecial
+                && cmh.getReferenceKind() != Const.REF_invokeVirtual && cmh.getReferenceKind() != Const.REF_invokeInterface)) {
             return null;
         }
 
@@ -661,13 +649,11 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
     static class FIInfo {
         private Method method;
         private SourceLineAnnotation srcLine;
-        private boolean precededByExplicitStackOp;
         private int refKind;
 
-        public FIInfo(Method method, SourceLineAnnotation srcLine, boolean precededByExplicitStackOp, int referenceKind) {
+        public FIInfo(Method method, SourceLineAnnotation srcLine, int referenceKind) {
             this.method = method;
             this.srcLine = srcLine;
-            this.precededByExplicitStackOp = precededByExplicitStackOp;
             this.refKind = referenceKind;
         }
 
@@ -677,10 +663,6 @@ public class FunctionalInterfaceIssues extends BytecodeScanningDetector {
 
         public SourceLineAnnotation getSrcLine() {
             return srcLine;
-        }
-
-        public boolean wasPrecededByExplicitStackOp() {
-            return precededByExplicitStackOp;
         }
 
         public int getReferenceKind() {
